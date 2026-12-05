@@ -20,6 +20,61 @@ typedef NS_ENUM(NSUInteger, MessageType)
     MessageTypeDSUSPadDataRsp = 0x100002,
 };
 
+#define UPS_DEFAULTS_KEY @"updatesPerSec"
+
+// Pad button bits as sent in the DSU pad data packet (same layout as DS4Windows).
+// byte 0: DLeft DDown DRight DUp Options(+) R3 L3 Share(-)
+// byte 1: Y(Square) B(Cross) A(Circle) X(Triangle) R1 L1 R2 L2
+// byte 2: Home(PS), byte 3: Capture(touchpad click)
+#define PAD(byteIdx, bit) (((byteIdx) << 8) | (bit))
+
+
+// On-screen analog stick. Reports x/y as 0..255 with 128 centered and y=255 up.
+@interface StickView : UIView
+@property (nonatomic, copy) void (^onMove)(uint8_t x, uint8_t y);
+@property (nonatomic, strong) UIView *knob;
+@end
+
+@implementation StickView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    self.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    self.layer.cornerRadius = frame.size.width / 2;
+    CGFloat k = frame.size.width * 0.4;
+    _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, k, k)];
+    _knob.backgroundColor = [UIColor colorWithWhite:0.45 alpha:1];
+    _knob.layer.cornerRadius = k / 2;
+    _knob.userInteractionEnabled = NO;
+    _knob.center = CGPointMake(frame.size.width / 2, frame.size.height / 2);
+    [self addSubview:_knob];
+    return self;
+}
+
+- (void)moveTo:(UITouch *)touch {
+    CGFloat r = self.bounds.size.width / 2;
+    CGPoint p = [touch locationInView:self];
+    CGFloat dx = p.x - r, dy = p.y - r, d = hypot(dx, dy);
+    if(d > r) {
+        dx = dx * r / d;
+        dy = dy * r / d;
+    }
+    _knob.center = CGPointMake(r + dx, r + dy);
+    self.onMove((uint8_t)lround(127.5 + dx / r * 127.5), (uint8_t)lround(127.5 - dy / r * 127.5));
+}
+
+- (void)reset {
+    _knob.center = CGPointMake(self.bounds.size.width / 2, self.bounds.size.height / 2);
+    self.onMove(128, 128);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self moveTo:touches.anyObject]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self moveTo:touches.anyObject]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self reset]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self reset]; }
+
+@end
+
 
 @interface ViewController () {
     // ** Networking **
@@ -35,6 +90,11 @@ typedef NS_ENUM(NSUInteger, MessageType)
     bool accelerometerEnabled;
     int updatesPerSec;
     UIDeviceOrientation orientation;
+
+    // ** Controller **
+    uint8_t padButtons[4];  // see PAD() above
+    uint8_t leftStick[2], rightStick[2];
+    UIView *controllerView;
 }
 
 @end
@@ -55,8 +115,20 @@ typedef NS_ENUM(NSUInteger, MessageType)
     // ** Gyroscope **
     
     accelerometerEnabled = true;
-    [self setUpdatesPerSec:50];
-    
+    NSInteger savedUps = [[NSUserDefaults standardUserDefaults] integerForKey:UPS_DEFAULTS_KEY];
+    [self setUpdatesPerSec:savedUps > 0 ? (int)savedUps : 100];
+
+
+    // ** Controller **
+
+    leftStick[0] = leftStick[1] = rightStick[0] = rightStick[1] = 128;
+
+    // keep the screen on while the app is open (iOS may reset this when the app becomes inactive)
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+    }];
+
     
     // ** UI **
     
@@ -81,6 +153,137 @@ typedef NS_ENUM(NSUInteger, MessageType)
     NSString *buildString = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
     NSString *versionBuildString = [NSString stringWithFormat:@"v%@ (%@)", versionString, buildString];
     [_versionLabel setText:versionBuildString];
+
+    UIButton *controllerButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [controllerButton setTitle:@"🎮 Controller" forState:UIControlStateNormal];
+    controllerButton.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+    controllerButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [controllerButton addTarget:self action:@selector(showController) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:controllerButton];
+    UIView *orientationStack = [_orientationButtons.firstObject superview];
+    [NSLayoutConstraint activateConstraints:@[
+        [controllerButton.topAnchor constraintEqualToAnchor:orientationStack.bottomAnchor constant:40],
+        [controllerButton.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    ]];
+}
+
+
+// ** Controller overlay **
+
+- (void)setPad:(NSInteger)tag pressed:(BOOL)pressed {
+    uint8_t bit = tag & 0xFF;
+    if(pressed)
+        padButtons[tag >> 8] |= bit;
+    else
+        padButtons[tag >> 8] &= ~bit;
+}
+
+- (void)padDown:(UIButton *)button {
+    [self setPad:button.tag pressed:YES];
+    button.alpha = 0.5;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+}
+
+- (void)padUp:(UIButton *)button {
+    [self setPad:button.tag pressed:NO];
+    button.alpha = 1;
+}
+
+- (UIButton *)addPadButton:(NSString *)title tag:(NSInteger)tag center:(CGPoint)center size:(CGSize)size round:(BOOL)round {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(0, 0, size.width, size.height);
+    b.center = center;
+    b.tag = tag;
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    b.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1];
+    b.layer.cornerRadius = round ? MIN(size.width, size.height) / 2 : 10;
+    [b addTarget:self action:@selector(padDown:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [b addTarget:self action:@selector(padUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    [controllerView addSubview:b];
+    return b;
+}
+
+- (StickView *)addStickWithCenter:(CGPoint)center size:(CGFloat)size target:(uint8_t *)target {
+    StickView *stick = [[StickView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
+    stick.center = center;
+    stick.onMove = ^(uint8_t x, uint8_t y) {
+        target[0] = x;
+        target[1] = y;
+    };
+    [controllerView addSubview:stick];
+    return stick;
+}
+
+// Portrait layout modeled on a Switch Pro Controller:
+// shoulders on top, -/+ capture/home below, left stick + ABXY, then D-pad + right stick, L3/R3 at the bottom.
+- (void)showController {
+    if(!serverStarted)
+        [self startServer];
+
+    controllerView = [[UIView alloc] initWithFrame:self.view.bounds];
+    controllerView.backgroundColor = [UIColor blackColor];
+    controllerView.multipleTouchEnabled = YES;
+    [self.view addSubview:controllerView];
+
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    CGFloat w = safe.size.width, x0 = safe.origin.x, y = safe.origin.y + 10;
+    CGFloat leftX = x0 + w / 4, rightX = x0 + w * 3 / 4;
+
+    // shoulders: ZL L R ZR
+    CGFloat sw = (w - 50) / 4;
+    NSArray *shoulders = @[@[@"ZL", @(PAD(1, 0x01))], @[@"L", @(PAD(1, 0x04))], @[@"R", @(PAD(1, 0x08))], @[@"ZR", @(PAD(1, 0x02))]];
+    for(int i = 0; i < 4; i++) {
+        [self addPadButton:shoulders[i][0] tag:[shoulders[i][1] integerValue]
+                    center:CGPointMake(x0 + 10 + sw / 2 + i * (sw + 10), y + 25) size:CGSizeMake(sw, 50) round:NO];
+    }
+    y += 50 + 16;
+
+    // - capture | home +
+    CGSize small = CGSizeMake(60, 44);
+    [self addPadButton:@"−" tag:PAD(0, 0x01) center:CGPointMake(x0 + 10 + 30, y + 22) size:small round:YES];
+    [self addPadButton:@"◉" tag:PAD(3, 0x01) center:CGPointMake(x0 + 10 + 30 + 70, y + 22) size:small round:YES];
+    [self addPadButton:@"⌂" tag:PAD(2, 0x01) center:CGPointMake(x0 + w - 10 - 30 - 70, y + 22) size:small round:YES];
+    [self addPadButton:@"+" tag:PAD(0, 0x08) center:CGPointMake(x0 + w - 10 - 30, y + 22) size:small round:YES];
+    y += 44 + 24;
+
+    CGFloat cluster = MIN(w / 2 - 20, 170);
+    CGFloat b = cluster / 3;
+
+    // left stick | ABXY diamond
+    CGFloat cy = y + cluster / 2;
+    [self addStickWithCenter:CGPointMake(leftX, cy) size:cluster * 0.9 target:leftStick];
+    [self addPadButton:@"X" tag:PAD(1, 0x10) center:CGPointMake(rightX, cy - b) size:CGSizeMake(b, b) round:YES];
+    [self addPadButton:@"A" tag:PAD(1, 0x20) center:CGPointMake(rightX + b, cy) size:CGSizeMake(b, b) round:YES];
+    [self addPadButton:@"B" tag:PAD(1, 0x40) center:CGPointMake(rightX, cy + b) size:CGSizeMake(b, b) round:YES];
+    [self addPadButton:@"Y" tag:PAD(1, 0x80) center:CGPointMake(rightX - b, cy) size:CGSizeMake(b, b) round:YES];
+    y += cluster + 30;
+
+    // D-pad | right stick
+    cy = y + cluster / 2;
+    [self addPadButton:@"▲" tag:PAD(0, 0x10) center:CGPointMake(leftX, cy - b) size:CGSizeMake(b, b) round:NO];
+    [self addPadButton:@"▶" tag:PAD(0, 0x20) center:CGPointMake(leftX + b, cy) size:CGSizeMake(b, b) round:NO];
+    [self addPadButton:@"▼" tag:PAD(0, 0x40) center:CGPointMake(leftX, cy + b) size:CGSizeMake(b, b) round:NO];
+    [self addPadButton:@"◀" tag:PAD(0, 0x80) center:CGPointMake(leftX - b, cy) size:CGSizeMake(b, b) round:NO];
+    [self addStickWithCenter:CGPointMake(rightX, cy) size:cluster * 0.9 target:rightStick];
+    y += cluster + 24;
+
+    // L3 | close | R3
+    [self addPadButton:@"L3" tag:PAD(0, 0x02) center:CGPointMake(leftX, y + 22) size:small round:YES];
+    [self addPadButton:@"R3" tag:PAD(0, 0x04) center:CGPointMake(rightX, y + 22) size:small round:YES];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"⚙︎ Settings" forState:UIControlStateNormal];
+    [close sizeToFit];
+    close.center = CGPointMake(x0 + w / 2, y + 22);
+    [close addTarget:self action:@selector(hideController) forControlEvents:UIControlEventTouchUpInside];
+    [controllerView addSubview:close];
+}
+
+- (void)hideController {
+    [controllerView removeFromSuperview];
+    controllerView = nil;
+    memset(padButtons, 0, sizeof(padButtons));
+    leftStick[0] = leftStick[1] = rightStick[0] = rightStick[1] = 128;
 }
 
 
@@ -94,6 +297,7 @@ typedef NS_ENUM(NSUInteger, MessageType)
     [_updateIntervalSlider setValue:ups];
     [_updateIntervalTextField setText:[NSString stringWithFormat:@"%d", ups]];
     updatesPerSec = ups;
+    [[NSUserDefaults standardUserDefaults] setInteger:ups forKey:UPS_DEFAULTS_KEY];
     if(motionManager)
         [motionManager setDeviceMotionUpdateInterval:(1.0 / updatesPerSec)];
 }
@@ -316,25 +520,19 @@ typedef NS_ENUM(NSUInteger, MessageType)
     *(uint32_t *)(outPtr) = (uint32_t)packetCounter++;
     outPtr += 4;
     
-    *outPtr = 0;    // high nib: Dpad | low nib: Opt/Share/L3/R3
-    outPtr++;
-    *outPtr = 0;    // high nib: A/B/X/Y | low nib: L1/R1/L2/R2
-    outPtr++;
-    *outPtr = 0;    // PS
-    outPtr++;
-    *outPtr = 0;    // TouchButton
-    outPtr++;
-    
-    *(uint16_t *)(outPtr) = 0;  // left stick
-    outPtr += 2;
-    *(uint16_t *)(outPtr) = 0;  // right stick
-    outPtr += 2;
-    *(uint32_t *)(outPtr) = 0;  // Dpad
+    memcpy(outPtr, padButtons, 4);  // buttons 1, buttons 2, PS (Home), TouchButton (Capture)
     outPtr += 4;
-    *(uint32_t *)(outPtr) = 0;  // A/B/X/Y
-    outPtr += 4;
-    *(uint32_t *)(outPtr) = 0;  // L1/R1/L2/R2
-    outPtr += 4;
+
+    *outPtr++ = leftStick[0];
+    *outPtr++ = leftStick[1];
+    *outPtr++ = rightStick[0];
+    *outPtr++ = rightStick[1];
+
+    // analog pressure: DLeft DDown DRight DUp, then Y B A X R1 L1 R2 L2 (same bit order as the bitmasks)
+    for(int i = 0; i < 4; i++)
+        *outPtr++ = (padButtons[0] & (0x80 >> i)) ? 255 : 0;
+    for(int i = 0; i < 8; i++)
+        *outPtr++ = (padButtons[1] & (0x80 >> i)) ? 255 : 0;
     
     memset(outPtr, 0, 12); // touchpad
     outPtr += 12;

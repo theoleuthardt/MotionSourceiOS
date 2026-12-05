@@ -1,0 +1,34 @@
+name: Build unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pods
+        run: pod install
+
+      - name: Build
+        run: |
+          xcodebuild -workspace MotionSourceiOS.xcworkspace -scheme MotionSourceiOS \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=12.0 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/MotionSourceiOS.app Payload/
+          zip -qry MotionSourceiOS.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotionSourceiOS-ipa
+          path: MotionSourceiOS.ipa
