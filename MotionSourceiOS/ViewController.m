@@ -526,7 +526,7 @@ typedef NS_ENUM(NSUInteger, MessageType)
     *outPtr++ = leftStick[0];
     *outPtr++ = leftStick[1];
     *outPtr++ = rightStick[0];
-    *outPtr++ = 255 - rightStick[1];  // yuzu-based emulators read the right stick Y axis inverted
+    *outPtr++ = rightStick[1];
 
     // analog pressure: DLeft DDown DRight DUp, then Y B A X R1 L1 R2 L2 (same bit order as the bitmasks)
     for(int i = 0; i < 4; i++)
